@@ -1,0 +1,279 @@
+# Prepared from the supplied review YAML. Build remains disabled for static review.
+# workflow_dispatch requires this workflow in the default branch.
+# Repository flags are project controls. Platform execution policies apply independently.
+name: lavka-preview-arm64-debug-apk
+
+on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        description: "Полный SHA исходников приложения для checkout"
+        required: true
+        type: string
+      confirm:
+        description: "Введите ровно: BUILD-PREVIEW-APK"
+        required: true
+        type: string
+
+# Права по умолчанию: никаких. Каждый job запрашивает только то, что ему нужно.
+permissions: {}
+
+concurrency:
+  group: lavka-preview-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FLUTTER_VERSION: "3.47.9"
+  EXPECTED_APPLICATION_ID: "ru.katya.lavka.preview"
+  EXPECTED_GRADLE_VERSION: "9.3.1"
+  ORG_GRADLE_PROJECT_lavkaPreview: "true"
+  CI: "true"
+  FLUTTER_SUPPRESS_ANALYTICS: "true"
+  PUB_ENVIRONMENT: "ci"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Ворота: без репозиторных переменных и осознанного ввода сборка не начнётся.
+  # ---------------------------------------------------------------------------
+  gate:
+    name: gate (config approved + inputs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Verify approval flag and inputs
+        env:
+          CI_ENABLED: ${{ vars.LAVKA_CI_ENABLED }}
+          INPUT_SHA: ${{ inputs.expected_sha }}
+          INPUT_CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          [ "${CI_ENABLED:-}" = "true" ] \
+            || fail "LAVKA_CI_ENABLED != true. Конфигурация ещё не одобрена владелицей/ревьюером."
+
+          [ "${INPUT_CONFIRM}" = "BUILD-PREVIEW-APK" ] \
+            || fail "Неверная строка подтверждения."
+
+          printf '%s' "${INPUT_SHA}" | grep -Eq '^[0-9a-f]{40}$' \
+            || fail "expected_sha должен быть полным 40-символьным SHA в нижнем регистре."
+
+          echo "Gate passed for source ${INPUT_SHA}"
+
+  # ---------------------------------------------------------------------------
+  # 2. Сборка
+  # ---------------------------------------------------------------------------
+  build:
+    name: build arm64 debug apk
+    # Static review only: do not activate while execution authorization is unresolved.
+    if: ${{ false }}
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      # --- 2.1 Сетевая защита ДО любых сторонних действий -------------------
+      - name: Install network guard (block cloud metadata / link-local)
+        run: |
+          set -euo pipefail
+          sudo iptables -w -I OUTPUT 1 -d 169.254.0.0/16 -j REJECT
+          sudo iptables -w -I OUTPUT 1 -d 100.100.100.200/32 -j REJECT
+          sudo ip6tables -w -I OUTPUT 1 -d fe80::/10 -j REJECT
+          sudo ip6tables -w -I OUTPUT 1 -d fd00:ec2::254/128 -j REJECT
+          cat > "${RUNNER_TEMP}/verify-netguard.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          sudo iptables -w -C OUTPUT -d 169.254.0.0/16 -j REJECT
+          sudo iptables -w -C OUTPUT -d 100.100.100.200/32 -j REJECT
+          sudo ip6tables -w -C OUTPUT -d fe80::/10 -j REJECT
+          sudo ip6tables -w -C OUTPUT -d fd00:ec2::254/128 -j REJECT
+          EOF
+          chmod +x "${RUNNER_TEMP}/verify-netguard.sh"
+          "${RUNNER_TEMP}/verify-netguard.sh"
+
+      # --- 2.2 Исходники ---------------------------------------------------
+      # actions/checkout v4.4.0
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.expected_sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Assert checked-out commit
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${EXPECTED_SOURCE_SHA}"
+          test -z "$(git status --porcelain)"
+          echo "HEAD=$(git rev-parse HEAD)"
+
+      - name: Verify unchanged Gallery2 images
+        run: python3 -I tools/verify_gallery2_assets.py
+
+      # --- 2.3 Java 17 из образа раннера (без отдельного action) -----------
+      - name: Select JDK 17
+        run: |
+          set -euo pipefail
+          test -n "${JAVA_HOME_17_X64:-}" || { echo "::error::JDK 17 not found on runner"; exit 1; }
+          echo "JAVA_HOME=${JAVA_HOME_17_X64}" >> "$GITHUB_ENV"
+          echo "${JAVA_HOME_17_X64}/bin" >> "$GITHUB_PATH"
+
+      # --- 2.4 Flutter ------------------------------------------------------
+      # subosito/flutter-action v2.23.0
+      - name: Install Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: false
+
+      - name: Re-verify network guard after Flutter install
+        run: "${RUNNER_TEMP}/verify-netguard.sh"
+
+      - name: Toolchain versions (hard assertions)
+        run: |
+          set -euo pipefail
+          flutter config --no-analytics >/dev/null 2>&1 || true
+          dart --disable-analytics >/dev/null 2>&1 || true
+
+          flutter --version | tee "${RUNNER_TEMP}/flutter-version.txt"
+          grep -q "^Flutter ${FLUTTER_VERSION} " "${RUNNER_TEMP}/flutter-version.txt" \
+            || { echo "::error::Flutter != ${FLUTTER_VERSION}"; exit 1; }
+          grep -Eq "Dart 3\.13\." "${RUNNER_TEMP}/flutter-version.txt" \
+            || { echo "::error::Dart is not 3.13.x (pubspec requires >=3.13.0)"; exit 1; }
+
+          java -version 2>&1 | tee "${RUNNER_TEMP}/java-version.txt"
+          grep -Eq 'version "17\.' "${RUNNER_TEMP}/java-version.txt" \
+            || { echo "::error::Java is not 17"; exit 1; }
+
+          grep -q "gradle-${EXPECTED_GRADLE_VERSION}-" android/gradle/wrapper/gradle-wrapper.properties \
+            || { echo "::error::Gradle wrapper != ${EXPECTED_GRADLE_VERSION}"; exit 1; }
+          grep -q 'distributionSha256Sum' android/gradle/wrapper/gradle-wrapper.properties \
+            || echo "::warning::distributionSha256Sum не задан в gradle-wrapper.properties (рекомендуется закрепить)"
+
+          # Лицензии Android SDK не должны запрашиваться интерактивно (cmdline-tools 23+).
+          ls "${ANDROID_HOME}/licenses" >/dev/null 2>&1 \
+            || { echo "::error::Android SDK licenses directory is missing"; exit 1; }
+          test -n "$(find "${ANDROID_HOME}/licenses" -type f -size +0 | head -1)" \
+            || { echo "::error::Android SDK licenses directory is empty"; exit 1; }
+
+      - name: Assert applicationId preview wiring in Gradle config
+        run: |
+          set -euo pipefail
+          grep -R --include='*.kts' --include='*.gradle' -n "lavkaPreview" android \
+            || { echo "::error::lavkaPreview switch not found in android/ Gradle files"; exit 1; }
+          grep -R --include='*.kts' --include='*.gradle' -n "${EXPECTED_APPLICATION_ID}" android \
+            || { echo "::error::${EXPECTED_APPLICATION_ID} not found in android/ Gradle files"; exit 1; }
+
+      # --- 2.5 Зависимости и проверки -------------------------------------
+      - name: Pub get (lockfile enforced)
+        run: flutter pub get --enforce-lockfile
+
+      - name: Analyze
+        run: flutter analyze
+
+      - name: Test
+        run: flutter test --reporter expanded
+
+      # --- 2.6 Сборка -------------------------------------------------------
+      - name: Build debug APK (split per ABI)
+        run: flutter build apk --debug --target-platform android-arm64 --split-per-abi --no-pub
+
+      # --- 2.7 Проверка результата -----------------------------------------
+      - name: Verify APK (applicationId, ABI, certificate) and checksum
+        run: |
+          set -euo pipefail
+          APK="build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk"
+          test -s "${APK}" || { echo "::error::APK not found: ${APK}"; exit 1; }
+
+          BT="$(ls -1 "${ANDROID_HOME}/build-tools" | sort -V | tail -1)"
+          AAPT2="${ANDROID_HOME}/build-tools/${BT}/aapt2"
+          APKSIGNER="${ANDROID_HOME}/build-tools/${BT}/apksigner"
+
+          "${AAPT2}" dump badging "${APK}" > "${RUNNER_TEMP}/badging.txt"
+          grep -m1 '^package:' "${RUNNER_TEMP}/badging.txt"
+
+          grep -q "^package: name='${EXPECTED_APPLICATION_ID}'" "${RUNNER_TEMP}/badging.txt" \
+            || { echo "::error::applicationId mismatch"; exit 1; }
+          grep -q 'application-debuggable' "${RUNNER_TEMP}/badging.txt" \
+            || { echo "::error::APK is not debuggable"; exit 1; }
+
+          # versionName == pubspec (versionCode у split-per-abi получает смещение по ABI — не сравниваем).
+          PUB_NAME="$(grep -E '^version:' pubspec.yaml | head -1 | sed -E 's/version:[[:space:]]*([^+[:space:]]+).*/\1/')"
+          grep -Fq "versionName='${PUB_NAME}'" "${RUNNER_TEMP}/badging.txt" \
+            || { echo "::error::versionName != pubspec (${PUB_NAME})"; exit 1; }
+
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("build/app/outputs/flutter-apk/app-arm64-v8a-debug.apk") as apk:
+              abis = {name.split("/")[1] for name in apk.namelist()
+                      if name.startswith("lib/") and name.endswith(".so")}
+          if abis != {"arm64-v8a"}:
+              raise SystemExit(f"Unexpected APK native architectures: {sorted(abis)}")
+          PY
+
+          "${APKSIGNER}" verify --verbose --print-certs "${APK}" | tee "${RUNNER_TEMP}/certs.txt"
+          GOT="$(grep -m1 'certificate SHA-256 digest' "${RUNNER_TEMP}/certs.txt" | awk '{print $NF}' | tr 'A-F' 'a-f')"
+          # Compare APK signer to the existing repository debug certificate.
+          keytool -exportcert -keystore android/debug.keystore -alias androiddebugkey \
+            -storepass android -file "${RUNNER_TEMP}/expected-debug-cert.der"
+          WANT="$(sha256sum "${RUNNER_TEMP}/expected-debug-cert.der" | cut -d' ' -f1)"
+          [ "${GOT}" = "${WANT}" ] \
+            || { echo "::error::Signing certificate mismatch. got=${GOT} want=${WANT}"; exit 1; }
+
+          mkdir -p dist
+          cp "${APK}" dist/lavka-preview-arm64-v8a-debug.apk
+          (cd dist && sha256sum lavka-preview-arm64-v8a-debug.apk | tee SHA256SUMS)
+
+          {
+            echo "app_id=${EXPECTED_APPLICATION_ID}"
+            echo "pubspec_version=$(grep -E '^version:' pubspec.yaml | head -1)"
+            echo "apk_version_code=$(grep -m1 -o "versionCode='[0-9]*'" "${RUNNER_TEMP}/badging.txt")"
+            echo "git_sha=$(git rev-parse HEAD)"
+            echo "git_ref=${GITHUB_REF}"
+            echo "repository=${GITHUB_REPOSITORY}"
+            echo "workflow_ref=${GITHUB_WORKFLOW_REF}"
+            echo "workflow_sha=${GITHUB_WORKFLOW_SHA}"
+            echo "run_id=${GITHUB_RUN_ID}"
+            echo "run_attempt=${GITHUB_RUN_ATTEMPT}"
+            echo "runner_image=${ImageOS:-unknown}/${ImageVersion:-unknown}"
+            echo "flutter=$(head -1 "${RUNNER_TEMP}/flutter-version.txt")"
+            echo "cert_sha256=${GOT}"
+            echo "apk_sha256=$(cut -d' ' -f1 dist/SHA256SUMS)"
+          } | tee dist/BUILD_INFO.txt
+
+          {
+            echo "### Lavka preview APK"
+            echo ""
+            echo '```'
+            cat dist/BUILD_INFO.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # --- 2.8 Диагностика сети (всегда) -----------------------------------
+      - name: Network guard counters (link-local attempts during build)
+        if: always()
+        run: |
+          set +e
+          echo "Пакеты/байты по правилам защиты (не идентифицируют процесс):"
+          sudo iptables -w -vnL OUTPUT
+          sudo ip6tables -w -vnL OUTPUT
+          sudo iptables -vnL OUTPUT | awk '/169\.254\.0\.0\/16/ {print "dropped_packets=" $1}' \
+            | tee -a "${GITHUB_STEP_SUMMARY}"
+
+      # --- 2.9 Артефакт -----------------------------------------------------
+      # actions/upload-artifact v4.6.2
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lavka-preview-arm64-debug-${{ inputs.expected_sha }}
+          path: |
+            dist/lavka-preview-arm64-v8a-debug.apk
+            dist/SHA256SUMS
+            dist/BUILD_INFO.txt
+          if-no-files-found: error
+          retention-days: 30
